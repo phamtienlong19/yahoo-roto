@@ -25,7 +25,7 @@ The Trends view charts luck, rank and Win% by week. Tap your team's name to high
 - **Expected wins:** each week's all-play Win% added up. It is how many matchups your stats should have won.
 - **Luck:** real wins minus expected wins. **Category luck** is the same in categories won.
 - **Strength of schedule (SOS):** how often your opponents have won, counting every game they played, for those faced and those still to come.
-- **Playoff odds:** the rest of the season is played out 50,000 times from each team's strength. Standing is category points, and division winners qualify first if the league says so.
+- **Playoff odds:** the rest of the season is played out 50,000 times from each team's strength, with categories that move together and can tie. Standing is category points, and division winners qualify first if the league says so.
 - **Honest odds:** strength is treated as uncertain, so early odds stay cautious. The page grades itself on the weeks already played and shows who moved since last week. Rosters and injuries are not modelled.
 
 None of this is a Yahoo number.
