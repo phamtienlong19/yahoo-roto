@@ -835,9 +835,22 @@ PRIOR_WEEKS = 2                # the older fixed shrinkage: a team's weekly aver
 STRENGTH_DRAWS = 2000          # simulated seasons come in this many groups; each group draws every team's true strength afresh from what the data can say about it
 BATCHES = 10                   # the groups are split in this many batches to measure how much the percentages wobble from simulation noise
 HIST_SIMS = 8000                # the odds after each finished week are simulated with fewer seasons (they only draw a trend line)
+HISTORY_DRAWS = 400            # strength groups for those history runs under "m1" (its matchup chances cost more to work out)
+UNKNOWN_SCHEDULE_DRAWS = 1000  # ... and for the current odds under "m1" while some remaining week's pairings are not known
 SCHEDULE_PAGES_PER_PASS = 400  # the whole remaining schedule is read in the first pass (9 pages a week for 18 teams) and remembered; this only caps a runaway
 SCHEDULE_REFRESH = 24 * 3600   # a remembered week is read again after a day (a commissioner can change the schedule) ...
 SCHEDULE_REFRESH_WEEKS = 2     # ... but at most this many weeks per pass, oldest first, so the refresh is a trickle
+
+# The matchup model. "m1": categories move together (one shared factor per matchup, mostly how much a team played), a counting category can end level, and what is unsure
+# about a team's strength is drawn with the same shared factor. "m0": the earlier model (independent categories, never level); kept so the two stay comparable.
+ODDS_MODEL = "m1"
+# How strongly each category follows the shared factor, counted toward winning it (TO is negative: the weeks that win points tend to lose turnovers). Fitted on the first
+# five weeks of 2026-27 across four leagues and fixed here, never refitted by a pass. A category not listed moves on its own.
+CAT_LOADINGS = {"FG%": 0.10, "FT%": 0.0, "3PTM": 0.55, "PTS": 0.90, "REB": 0.65, "AST": 0.60, "ST": 0.43, "BLK": 0.30, "TO": -0.60}
+# 9-point Gauss-Hermite rule for a standard normal factor: (value, weight)
+_GH = ((0.0, 0.40634920634920635), (1.0232556637891326, 0.24409750289493909), (2.0768479786778302, 0.049916406765217969),
+       (3.2054290028564703, 0.0027891413212317675), (4.5127458633997826, 2.2345844007746563e-05))
+FACTOR_NODES = tuple((-x, w) for x, w in reversed(_GH[1:])) + _GH
 
 
 def _phi(x):
@@ -892,7 +905,8 @@ def fetch_schedule(fx, league, base, ids, weeks, cache, now, budget=SCHEDULE_PAG
 
 def strengths(weeks_data, specs, ids, half_life=None, eb=True):
     """Per category: each team's weekly strength and how sure we are of it. Only finished weeks are passed in.
-    {category: {"mean": {team: strength}, "se": {team: standard error of that strength}, "sd": week-to-week spread (the same for every team), "lower": fewer is better}}.
+    {category: {"mean": {team: strength}, "se": {team: standard error of that strength}, "sd": week-to-week spread (the same for every team), "lower": fewer is better,
+    "kind": "count" or "pct"}}.
     With eb (empirical Bayes) a team's average is pulled toward the league average by as much as the league's own spread says is right: how far real team strengths differ is
     estimated from how far the averages differ beyond what week-to-week noise explains (at least 10% of the observed spread is kept, so a small sample cannot declare every
     team identical), and the pull is tau2 / (tau2 + sd2 / weeks). `se` is what is left unsure: the simulation draws true strengths from it. Without eb the old fixed pull of PRIOR_WEEKS
@@ -928,7 +942,7 @@ def strengths(weeks_data, specs, ids, half_life=None, eb=True):
                 neff[t] = sw * sw / sum(w * w for _, w in xs)            # the weeks that count in full (equal weights: just the number of weeks)
         if not eb:
             means = {t: (sum(x * w for x, w in xs) + PRIOR_WEEKS * mu) / (sum(w for _, w in xs) + PRIOR_WEEKS) if xs else mu for t, xs in per.items()}
-            out[sp["cat"]] = {"mean": means, "se": {t: 0.0 for t in per}, "sd": math.sqrt(sd2), "lower": sp["lower"]}
+            out[sp["cat"]] = {"mean": means, "se": {t: 0.0 for t in per}, "sd": math.sqrt(sd2), "lower": sp["lower"], "kind": sp["kind"]}
             continue
         have = list(avg)
         if len(have) > 1:
@@ -950,57 +964,116 @@ def strengths(weeks_data, specs, ids, half_life=None, eb=True):
                 se[t] = math.sqrt(wgt * sd2 / neff[t])
             else:
                 mean[t], se[t] = mu, math.sqrt(tau2)
-        out[sp["cat"]] = {"mean": mean, "se": se, "sd": math.sqrt(sd2), "lower": sp["lower"]}
+        out[sp["cat"]] = {"mean": mean, "se": se, "sd": math.sqrt(sd2), "lower": sp["lower"], "kind": sp["kind"]}
     return out
 
 
-def cat_win_distribution(a, b, st, drawn=None, predictive=False):
-    """P(team a wins exactly k of the categories against b), k = 0..ncat: each category is a normal-difference chance, combined exactly. `drawn` ({category: {team: strength}})
-    replaces the estimated strengths with ones drawn for one simulated season; `predictive` (a forecast made now, strengths still uncertain) widens each category's spread by the
-    two strengths' standard errors instead."""
-    dist = [1.0]
+def cat_win_distribution(a, b, st, drawn=None, predictive=False, model=None):
+    """P(team a takes h/2 category points against b), h = 0..2*ncat (a won category 1, a level one 0.5), as a list indexed by h. Each category is a normal difference of the
+    two strengths. `drawn` ({category: {team: strength}}) replaces the estimated strengths with ones drawn for one simulated season; `predictive` (a forecast made now,
+    strengths still uncertain) widens each category's spread by the two strengths' standard errors instead.
+    Model "m1": the categories share one factor (CAT_LOADINGS), integrated over FACTOR_NODES; given the factor they are independent and combine exactly. A counting
+    category ends level when the difference is within half a unit; a percentage never does. Model "m0": independent categories, never level (odd h have no chance)."""
+    m1 = (model or ODDS_MODEL) == "m1"
+    terms = []
     for name, c in st.items():
         m = drawn[name] if drawn else c["mean"]
         var = 2 * c["sd"] ** 2
         if predictive:
             var += c.get("se", {}).get(a, 0.0) ** 2 + c.get("se", {}).get(b, 0.0) ** 2
         z = (m[a] - m[b]) / math.sqrt(var)
-        p = _phi(-z if c["lower"] else z)
-        new = [0.0] * (len(dist) + 1)
-        for k, q in enumerate(dist):
-            new[k] += q * (1 - p)
-            new[k + 1] += q * p
-        dist = new
-    return dist
+        if c["lower"]:
+            z = -z
+        if m1:
+            load = CAT_LOADINGS.get(name, 0.0)
+            band = 0.0 if c.get("kind") == "pct" else 0.5 / math.sqrt(var)
+            terms.append((z, load, 1.0 / math.sqrt(2 * (1 - load * load)), band))   # the third: turns a distance into erf's argument, given the factor
+        else:
+            terms.append(z)
+    if not m1:
+        dist = [1.0]
+        for z in terms:
+            p = _phi(z)
+            new = [0.0] * (len(dist) + 1)
+            for k, q in enumerate(dist):
+                new[k] += q * (1 - p)
+                new[k + 1] += q * p
+            dist = new
+        out = [0.0] * (2 * len(dist) - 1)
+        out[::2] = dist
+        return out
+    erf = math.erf
+    tied = [t for t in terms if t[1]]
+    total = [0.0] * (2 * len(tied) + 1)
+    for f, weight in FACTOR_NODES:
+        dist = [weight]
+        for z, load, scale, band in tied:
+            mid = z + load * f
+            win = 0.5 * (1.0 + erf((mid - band) * scale))
+            if band:
+                loss = 0.5 * (1.0 + erf((-mid - band) * scale))
+                level = 1.0 - win - loss
+                if level < 0.0:
+                    level = 0.0
+                dist = [x * loss + y * level + v * win for x, y, v in zip(dist + [0.0, 0.0], [0.0] + dist + [0.0], [0.0, 0.0] + dist)]
+            else:
+                loss = 1.0 - win
+                dist = [x * loss + v * win for x, v in zip(dist + [0.0, 0.0], [0.0, 0.0] + dist)]
+        total = [t + q for t, q in zip(total, dist)]
+    for z, load, scale, band in terms:                                     # a category that ignores the factor is the same at every node: combined once, at the end
+        if not load:
+            win = 0.5 * (1.0 + erf((z - band) * scale))
+            loss = 0.5 * (1.0 + erf((-z - band) * scale)) if band else 1.0 - win
+            level = max(0.0, 1.0 - win - loss)
+            total = [x * loss + y * level + v * win for x, y, v in zip(total + [0.0, 0.0], [0.0] + total + [0.0], [0.0, 0.0] + total)]
+    return total
 
 
-def simulate(st, ids, points, remaining, divisions=None, spots=None, div_winners=False, sims=SIMS, seed=1, draws=None, stats=None):
+def strength_draws(st, ids, groups, rnd, model=None):
+    """{category: {team: [standard normal draw for each of `groups` groups]}}, stratified, for every team whose strength is unsure (`se` > 0). Under "m1" each team has one
+    shared draw per group that its categories lean on by their CAT_LOADINGS, so every draw is still standard normal but the categories move together."""
+    inv, rand = statistics.NormalDist().inv_cdf, rnd.random
+
+    def stratified():
+        zs = [inv((k + rand()) / groups) for k in range(groups)]
+        rnd.shuffle(zs)
+        return zs
+    shared = {t: stratified() for t in ids} if (model or ODDS_MODEL) == "m1" else None
+    out = {}
+    for name, c in st.items():
+        out[name] = {}
+        load = CAT_LOADINGS.get(name, 0.0) if shared else 0.0
+        if c["lower"]:
+            load = -load                                                   # the loading counts toward winning: for "fewer is better" the raw number moves the other way
+        own = math.sqrt(1 - load * load)
+        for t in ids:
+            if c["se"].get(t, 0) > 0:
+                zs = stratified()
+                out[name][t] = [load * s + own * e for s, e in zip(shared[t], zs)] if load else zs
+    return out
+
+
+def simulate(st, ids, points, remaining, divisions=None, spots=None, div_winners=False, sims=SIMS, seed=1, draws=None, stats=None, model=None):
     """Play the rest of the regular season about `sims` times. points = {team: category points so far (a won category 1, level 0.5)}, remaining = [[pairs of that week] or None
     (pairing unknown: drawn at random)] per week. Standing = total category points (what Yahoo ranks category leagues by), level teams broken at random. Playoff places: with
     div_winners every division's leader plus the best of the rest by overall standing, otherwise the top `spots`.
     When the strengths in `st` carry a standard error ("se"), the seasons are played in groups (`draws` of them): each group first draws every team's true strength from what
     the data can say about it (stratified draws, so a few hundred groups cover the range evenly) and keeps it for the whole group, so a team that is truly good or bad stays so
-    across all its remaining weeks. Without "se" every season uses the estimates as they are. `stats`, when given, receives "margin": how many percentage points the playoff
-    chances may be off from simulation noise (95%), measured between batches of groups.
+    across all its remaining weeks. Under model "m1" one draw per team is shared by its categories (CAT_LOADINGS), so a team drawn as stronger tends to be stronger in the
+    categories that move together. Without "se" every season uses the estimates as they are. `stats`, when given, receives "margin": how many percentage points the playoff
+    chances may be off from simulation noise (95%), measured between batches of groups. A matchup splits its categories in halves (see cat_win_distribution).
     -> {team: {"playoff", "first", "rank" (expected), "dist": [P(finish 1st), ...]}}"""
     rnd = random.Random(seed)
     rand = rnd.random
     n, ncat = len(ids), len(st)
+    top = 2 * ncat
     ix = {t: i for i, t in enumerate(ids)}
     sampling = any(any(v > 0 for v in c.get("se", {}).values()) for c in st.values())
     groups = max(1, min(draws or STRENGTH_DRAWS, sims // 10)) if sampling else 1
     per = -(-sims // groups)
     total = groups * per
-    z = {}
-    if sampling:
-        inv = statistics.NormalDist().inv_cdf
-        for name, c in st.items():
-            z[name] = {}
-            for t in ids:
-                if c["se"].get(t, 0) > 0:
-                    zs = [inv((k + rand()) / groups) for k in range(groups)]
-                    rnd.shuffle(zs)
-                    z[name][t] = zs
+    model = model or ODDS_MODEL
+    z = strength_draws(st, ids, groups, rnd, model) if sampling else {}
     base_pts = [float(points[t]) for t in ids]
     divs = divisions or {}
     div_of = [divs.get(t) for t in ids]
@@ -1013,12 +1086,16 @@ def simulate(st, ids, points, remaining, divisions=None, spots=None, div_winners
         drawn = None
         if sampling:
             drawn = {name: {t: c["mean"][t] + (c["se"][t] * z[name][t][g] if t in z[name] else 0.0) for t in ids} for name, c in st.items()}
-        cache = {}
+        cache, dists = {}, {}
 
-        def cdf_of(a, b):                                               # cumulative chances that team a (index) wins 0..ncat categories against b, for this group's strengths
+        def cdf_of(a, b):                                               # cumulative chances that team a (index) takes 0, 0.5 .. ncat category points against b, for this group's strengths
             key = (a, b)
             if key not in cache:
-                d, acc, c = cat_win_distribution(ids[a], ids[b], st, drawn), 0.0, []
+                if model == "m1" and (b, a) in dists:                     # the same matchup seen from the other side is the mirror image
+                    d = dists[(b, a)][::-1]
+                else:
+                    d = dists[key] = cat_win_distribution(ids[a], ids[b], st, drawn, model=model)
+                acc, c = 0.0, []
                 for q in d:
                     acc += q
                     c.append(acc)
@@ -1036,9 +1113,10 @@ def simulate(st, ids, points, remaining, divisions=None, spots=None, div_winners
                 else:
                     pairs = wk
                 for a, b, c in pairs:
-                    k = bis(c, rand() * c[-1])
-                    if k > ncat:
-                        k = ncat
+                    h = bis(c, rand() * c[-1])                             # half points taken by a
+                    if h > top:
+                        h = top
+                    k = h * 0.5
                     pts[a] += k
                     pts[b] += ncat - k
             order = sorted(order_idx, key=lambda t: pts[t] + rand() * 0.01, reverse=True)      # level teams are separated at random (points move in halves)
@@ -1070,6 +1148,13 @@ def simulate(st, ids, points, remaining, divisions=None, spots=None, div_winners
         stats["margin"] = round(1.96 * worst * 100, 2) if len(used) > 1 else round(1.96 * math.sqrt(0.25 / total) * 100, 2)
     return {t: {"playoff": playoff[i] / total, "first": first[i] / total, "rank": sum((r + 1) * c for r, c in enumerate(dist[i])) / total, "dist": [c / total for c in dist[i]]}
             for t, i in ix.items()}
+
+
+def model_inputs(st):
+    """The part of a simulation's fingerprint that says which model ran on which strengths."""
+    return {"model": ODDS_MODEL, "loadings": sorted(CAT_LOADINGS.items()) if ODDS_MODEL == "m1" else None,
+            "st": {c: {"sd": round(v["sd"], 9), "lower": v["lower"], "kind": v.get("kind"), "mean": sorted((t, round(x, 9)) for t, x in v["mean"].items()),
+                       "se": sorted((t, round(x, 9)) for t, x in v.get("se", {}).items())} for c, v in st.items()}}
 
 
 def odds_path(cache, league):
@@ -1115,13 +1200,13 @@ def odds_history(settings, weeks_data, specs, ids, pairs_after, regular, cache, 
         if not st:
             continue
         remaining = [pairs_after.get(w) for w in range(k + 1, regular + 1)]
-        inputs = {"v": 3, "sims": HIST_SIMS, "draws": STRENGTH_DRAWS, "hl": half_life, "spots": spots, "dw": bool(settings.get("div_winners")), "points": pts[k - 1], "div": sorted(divisions.items()),
-                  "sched": [sorted(map(list, wk)) if wk else None for wk in remaining],
-                  "st": {c: {"sd": round(v["sd"], 9), "lower": v["lower"], "mean": sorted((t, round(x, 9)) for t, x in v["mean"].items())} for c, v in st.items()}}
+        draws = HISTORY_DRAWS if ODDS_MODEL == "m1" else STRENGTH_DRAWS
+        inputs = {"v": 4, "sims": HIST_SIMS, "draws": min(draws, STRENGTH_DRAWS), "hl": half_life, "spots": spots, "dw": bool(settings.get("div_winners")), "points": pts[k - 1], "div": sorted(divisions.items()),
+                  "sched": [sorted(map(list, wk)) if wk else None for wk in remaining], **model_inputs(st)}
         fp = hashlib.sha1(json.dumps(inputs, sort_keys=True, default=str).encode("utf-8")).hexdigest()
         entry = saved.get(str(k))
         if not (isinstance(entry, dict) and entry.get("fp") == fp and isinstance(entry.get("teams"), dict)):
-            res = simulate(st, ids, pts[k - 1], remaining, divisions, spots, settings.get("div_winners"), sims=HIST_SIMS, seed=int(league) * 1000 + k)
+            res = simulate(st, ids, pts[k - 1], remaining, divisions, spots, settings.get("div_winners"), sims=HIST_SIMS, seed=int(league) * 1000 + k, draws=inputs["draws"])
             entry = {"fp": fp, "teams": {str(t): round(r["playoff"], 4) for t, r in res.items()}}
             saved[str(k)] = entry
             changed = True
@@ -1131,7 +1216,7 @@ def odds_history(settings, weeks_data, specs, ids, pairs_after, regular, cache, 
     return out
 
 
-def backtest(weeks_data, specs, ids, half_life=None):
+def backtest(weeks_data, specs, ids, half_life=None, model=None):
     """How good would the model's matchup forecasts have been? Each finished week from the second on is forecast from the weeks before it (same strengths, same recency setting as
     the odds) and compared with what happened. -> {"games", "favouriteWon" (share of matchups the favourite won, a tie half), "brier" (mean squared miss; a coin flip scores
     0.25), "baseline", "bins" (50-60 / 60-70 / 70+ %: forecast against result), "weeks", "spreadRatio" (how much more real category scores swing than the model says; 1 = right)},
@@ -1149,12 +1234,11 @@ def backtest(weeks_data, specs, ids, half_life=None):
             res = head_to_head(tot[a], tot[b], specs)
             if sum(res) == 0:
                 continue
-            dist = cat_win_distribution(a, b, st, predictive=True)
-            half = ncat / 2.0
-            p = sum(q for j, q in enumerate(dist) if j > half) + (0.5 * dist[int(half)] if ncat % 2 == 0 else 0.0)
+            dist = cat_win_distribution(a, b, st, predictive=True, model=model)
+            p = sum(dist[ncat + 1:]) + 0.5 * dist[ncat]                   # index ncat = half of the category points: a level matchup
             y = 1.0 if res[0] > res[1] else 0.0 if res[0] < res[1] else 0.5
-            mean_k = sum(j * q for j, q in enumerate(dist))
-            swing_model += sum((j - mean_k) ** 2 * q for j, q in enumerate(dist))
+            mean_k = sum(h * 0.5 * q for h, q in enumerate(dist))
+            swing_model += sum((h * 0.5 - mean_k) ** 2 * q for h, q in enumerate(dist))
             swing_obs += (res[0] + res[2] / 2.0 - mean_k) ** 2
             if p < 0.5:                                                  # always the favourite's side
                 p, y = 1 - p, 1 - y
@@ -1216,9 +1300,11 @@ def odds_block(settings, weeks_data, specs, ids, final_cat_record, fx, league, b
         return None
     points = {t: float(final_cat_record[t][0]) + final_cat_record[t][2] / 2 for t in ids}
     divisions = settings.get("divisions") or {}
-    inputs = {"v": 5, "live": live, "sims": SIMS, "draws": STRENGTH_DRAWS, "hl": half_life, "spots": spots, "start": start, "dw": bool(settings.get("div_winners")), "left": left, "points": points,
-              "div": sorted(divisions.items()), "sched": [sorted(map(list, wk)) if wk else None for wk in remaining],
-              "st": {c: {"sd": round(v["sd"], 9), "lower": v["lower"], "mean": sorted((t, round(x, 9)) for t, x in v["mean"].items())} for c, v in st.items()}}
+    draws = STRENGTH_DRAWS
+    if ODDS_MODEL == "m1" and not all(remaining):                          # random opponents mean many more matchups to work out: fewer groups, a wider margin
+        draws = min(draws, UNKNOWN_SCHEDULE_DRAWS)
+    inputs = {"v": 6, "live": live, "sims": SIMS, "draws": draws, "hl": half_life, "spots": spots, "start": start, "dw": bool(settings.get("div_winners")), "left": left, "points": points,
+              "div": sorted(divisions.items()), "sched": [sorted(map(list, wk)) if wk else None for wk in remaining], **model_inputs(st)}
     fp = hashlib.sha1(json.dumps(inputs, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     p = odds_path(cache, league)
     try:
@@ -1229,11 +1315,15 @@ def odds_block(settings, weeks_data, specs, ids, final_cat_record, fx, league, b
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     sim_stats = {}
-    res = simulate(st, ids, points, remaining, divisions, spots, settings.get("div_winners"), sims=SIMS, seed=int(league) * 1000 + done, stats=sim_stats)
+    res = simulate(st, ids, points, remaining, divisions, spots, settings.get("div_winners"), sims=SIMS, seed=int(league) * 1000 + done, draws=draws, stats=sim_stats)
     r4 = lambda x: round(x, 4)                                          # noqa: E731
     known = sum(1 for x in remaining if x)
+    model = {"version": 3, "name": ODDS_MODEL, "strength": "empirical Bayes, drawn per simulated season", "halfLife": half_life, "tested": tested}
+    if ODDS_MODEL != "m0":                                                 # how the earlier model would have done on the same weeks, so the two stay comparable
+        old = backtest(weeks_data[:done], specs, ids, half_life, model="m0")
+        model["m0"] = old and {k: old[k] for k in ("games", "favouriteWon", "brier", "spreadRatio")}
     out = {"spots": spots, "regularWeeks": regular, "remaining": left, "scheduleWeeks": known, "complete": known == len(remaining), "sims": SIMS,
-           "margin": sim_stats.get("margin"), "model": {"version": 2, "strength": "empirical Bayes, drawn per simulated season", "halfLife": half_life, "tested": tested}, "accuracy": backtest(weeks_data[:done], specs, ids, half_life),
+           "margin": sim_stats.get("margin"), "model": model, "accuracy": backtest(weeks_data[:done], specs, ids, half_life),
            "divisions": sorted(set(divisions.values())) or None, "divisionWinners": bool(settings.get("div_winners") and divisions),
            "teams": {str(t): {"playoff": r4(r["playoff"]), "first": r4(r["first"]), "rank": r4(r["rank"]), "dist": [r4(x) for x in r["dist"]],
                               "division": divisions.get(t), "points": points[t]} for t, r in res.items()}}

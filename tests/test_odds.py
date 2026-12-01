@@ -18,6 +18,126 @@ def flat_strength(ids, cats=9, mean=None, sd=10.0):
     return {"C%d" % i: {"mean": {t: (mean or {}).get(t, 100.0) for t in ids}, "sd": sd, "lower": False} for i in range(cats)}
 
 
+def named_strength(ids, cats, mean, sd=10.0, se=0.0):
+    """Strengths for real category names, so the model's loadings and tie rule apply."""
+    return {c: {"mean": {t: mean.get(t, 100.0) for t in ids}, "se": {t: se for t in ids}, "sd": sd, "lower": c == "TO", "kind": "pct" if c.endswith("%") else "count"} for c in cats}
+
+
+def reference_inputs():
+    """The saved example and its answers from the model as it was before "m1" (tests/fixtures/odds_m0.json)."""
+    with open(os.path.join(HERE, "fixtures", "odds_m0.json"), encoding="utf-8") as f:
+        ref = json.load(f)
+    ids = ref["ids"]
+    st = {c: {"mean": dict(zip(ids, v["mean"])), "se": dict(zip(ids, v["se"])), "sd": v["sd"], "lower": v["lower"], "kind": "pct" if c.endswith("%") else "count"}
+          for c, v in ref["st"].items()}
+    return ref, ids, st
+
+
+class MatchupModel(unittest.TestCase):
+    def test_m0_still_gives_exactly_the_numbers_of_the_earlier_model(self):
+        ref, ids, st = reference_inputs()
+        remaining = [None if w is None else [tuple(p) for p in w] for w in ref["remaining"]]
+        stats = {}
+        res = yr.simulate(st, ids, dict(zip(ids, ref["points"])), remaining, dict(zip(ids, ref["divisions"])), ref["spots"], True, sims=ref["sims"], draws=ref["draws"],
+                          seed=ref["seed"], stats=stats, model="m0")
+        self.assertEqual([res[t] for t in ids], ref["expect"]["teams"])                            # counts of seasons: equal, not just close
+        self.assertEqual(stats["margin"], ref["expect"]["margin"])
+        for got, want in ((yr.cat_win_distribution(1, 2, st, model="m0"), ref["expect"]["dist_1_2"]),
+                          (yr.cat_win_distribution(3, 8, st, predictive=True, model="m0"), ref["expect"]["dist_3_8_predictive"])):
+            self.assertEqual(got[1::2], [0.0] * 9)                                                 # never level
+            for x, y in zip(got[::2], want):
+                self.assertAlmostEqual(x, y, places=12)
+
+    def test_the_factor_rule_integrates_a_standard_normal(self):
+        moment = lambda k: sum(w * x ** k for x, w in yr.FACTOR_NODES)                              # noqa: E731
+        self.assertEqual(len(yr.FACTOR_NODES), 9)
+        for k, want in ((0, 1), (1, 0), (2, 1), (3, 0), (4, 3), (6, 15), (8, 105)):
+            self.assertAlmostEqual(moment(k), want, places=9)
+
+    def test_ties_and_shared_categories_match_a_calculation_the_long_way(self):
+        import itertools
+        st = named_strength([1, 2], ["PTS", "TO", "FT%", "REB"], {1: 104.0, 2: 98.0}, sd=6.0, se=2.0)
+        grid = [i / 25.0 for i in range(-150, 151)]
+        weight = [math.exp(-x * x / 2) for x in grid]
+        total = sum(weight)
+        want = [0.0] * 9
+        for f, w in zip(grid, weight):
+            per = []
+            for name, c in st.items():
+                var = 2 * 6.0 ** 2 + 2 * 2.0 ** 2
+                z = (c["mean"][1] - c["mean"][2]) / math.sqrt(var) * (-1 if c["lower"] else 1)
+                load, band = yr.CAT_LOADINGS[name], 0.0 if c["kind"] == "pct" else 0.5 / math.sqrt(var)
+                rest = math.sqrt(1 - load * load)
+                win, loss = yr._phi((z + load * f - band) / rest), yr._phi((-z - load * f - band) / rest)
+                per.append((loss, 1 - win - loss, win))
+            for pattern in itertools.product(range(3), repeat=len(per)):                            # every lost / level / won combination
+                p = w / total
+                for outcome, chances in zip(pattern, per):
+                    p *= chances[outcome]
+                want[sum(pattern)] += p
+        got = yr.cat_win_distribution(1, 2, st, predictive=True)
+        self.assertEqual(len(got), 9)
+        for g, x in zip(got, want):
+            self.assertAlmostEqual(g, x, delta=0.002)
+
+    def test_the_two_sides_mirror_each_other_and_add_up(self):
+        _, _, st = reference_inputs()
+        a, b = yr.cat_win_distribution(2, 5, st), yr.cat_win_distribution(5, 2, st)
+        self.assertAlmostEqual(sum(a), 1, places=12)
+        for x, y in zip(a, b[::-1]):
+            self.assertAlmostEqual(x, y, places=12)
+
+    def test_a_percentage_is_never_level_and_a_close_count_often_is(self):
+        same = named_strength([1, 2], ["FG%"], {}, sd=0.2)
+        self.assertAlmostEqual(yr.cat_win_distribution(1, 2, same)[1], 0.0, places=12)
+        blocks = named_strength([1, 2], ["BLK"], {}, sd=2.0)
+        self.assertAlmostEqual(yr.cat_win_distribution(1, 2, blocks)[1], 2 * yr._phi(0.5 / math.sqrt(8)) - 1, delta=0.002)
+
+    def test_winning_points_goes_with_losing_turnovers(self):
+        both = yr.cat_win_distribution(1, 2, named_strength([1, 2], ["PTS", "TO"], {}, sd=60.0))
+        alone = [yr.cat_win_distribution(1, 2, named_strength([1, 2], [c], {}, sd=60.0)) for c in ("PTS", "TO")]
+        self.assertAlmostEqual(both[4], 0.25 + math.asin(-0.9 * 0.6) / (2 * math.pi), delta=0.006)  # two even coins with correlation -0.54: about 16%, not 25%
+        self.assertAlmostEqual(alone[0][2] * alone[1][2], 0.25, delta=0.006)
+
+    def test_level_categories_move_the_standings_in_halves(self):
+        ids = [1, 2]
+        st = named_strength(ids, ["PTS"], {}, sd=0.01)                                              # as good as certain to end level
+        res = yr.simulate(st, ids, {1: 10.5, 2: 10.0}, [[(1, 2)]] * 3, spots=1, sims=500)
+        self.assertEqual(res[1]["playoff"], 1.0)                                                    # half a point ahead, and it stays that way
+
+    def test_strength_draws_move_together_and_stay_standard_normal(self):
+        import random
+        import statistics
+        ids = [1, 2]
+        st = named_strength(ids, ["PTS", "REB", "TO", "FT%"], {}, se=1.0)
+        z = yr.strength_draws(st, ids, 4000, random.Random(5), "m1")
+        for c in st:
+            self.assertAlmostEqual(statistics.fmean(z[c][1]), 0.0, delta=0.05)
+            self.assertAlmostEqual(statistics.pvariance(z[c][1]), 1.0, delta=0.07)
+        corr = lambda a, b, t=1, u=1: statistics.fmean(x * y for x, y in zip(z[a][t], z[b][u]))   # noqa: E731
+        self.assertAlmostEqual(corr("PTS", "REB"), 0.9 * 0.65, delta=0.06)
+        self.assertAlmostEqual(corr("PTS", "TO"), 0.9 * 0.6, delta=0.06)                            # more points, more turnovers (the raw number)
+        self.assertAlmostEqual(corr("PTS", "FT%"), 0.0, delta=0.06)
+        self.assertAlmostEqual(corr("PTS", "PTS", 1, 2), 0.0, delta=0.06)                           # teams stay independent of each other
+        apart = yr.strength_draws(st, ids, 4000, random.Random(5), "m0")
+        self.assertAlmostEqual(statistics.fmean(x * y for x, y in zip(apart["PTS"][1], apart["REB"][1])), 0.0, delta=0.06)
+
+    def test_switching_the_model_is_reported_and_simulated_afresh(self):
+        saved = yr.ODDS_MODEL
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                new = golden.build_report(18, 5, regular=10, cache=d)["odds"]
+                yr.ODDS_MODEL = "m0"
+                old = golden.build_report(18, 5, regular=10, cache=d)["odds"]
+            finally:
+                yr.ODDS_MODEL = saved
+        self.assertEqual((new["model"]["name"], old["model"]["name"]), ("m1", "m0"))
+        self.assertEqual(new["model"]["m0"], {k: old["accuracy"][k] for k in ("games", "favouriteWon", "brier", "spreadRatio")})
+        self.assertNotIn("m0", old["model"])
+        self.assertNotEqual(new["teams"], old["teams"])
+        self.assertNotEqual(new["history"], old["history"])
+
+
 class Settings(unittest.TestCase):
     TEXT = ("<html><body>League Name: L League Logo: x Scoring Type: Head-to-Head - Categories Make League Publicly Viewable: Yes Playoffs: 6 teams - Week 19, 20 and 21 (ends Sunday, Mar 28) "
             "Playoff Tie-Breaker: Best regular season record vs opponent wins Divisions: Yes (2 divisions) Playoff Seeding Options: Division winners advance but seeded by overall standings "
@@ -135,7 +255,7 @@ class Simulation(unittest.TestCase):
 class Accuracy(unittest.TestCase):
     def test_the_simulation_agrees_with_an_exact_calculation_on_a_small_league(self):
         ids = [1, 2, 3, 4]
-        st = flat_strength(ids, cats=5, mean={1: 112.0, 2: 104.0, 3: 96.0, 4: 90.0}, sd=12.0)
+        st = named_strength(ids, ["PTS", "REB", "TO", "FG%", "ST"], {1: 112.0, 2: 104.0, 3: 96.0, 4: 90.0}, sd=12.0)
         points = {1: 20.0, 2: 21.0, 3: 22.5, 4: 19.0}
         weeks = [[(1, 2), (3, 4)], [(1, 3), (2, 4)]]
         import itertools
@@ -145,13 +265,14 @@ class Accuracy(unittest.TestCase):
             for a, b in w:
                 dists[(a, b)] = yr.cat_win_distribution(a, b, st)
         outcomes = [(wk, a, b) for wk in range(2) for a, b in weeks[wk]]
-        for ks in itertools.product(range(6), repeat=len(outcomes)):
+        self.assertGreater(sum(dists[(1, 2)][1::2]), 0.01)                                        # half points really happen
+        for ks in itertools.product(range(11), repeat=len(outcomes)):
             pr = 1.0
             pts = dict(points)
-            for k, (wk, a, b) in zip(ks, outcomes):
-                pr *= dists[(a, b)][k]
-                pts[a] += k
-                pts[b] += 5 - k
+            for h, (wk, a, b) in zip(ks, outcomes):
+                pr *= dists[(a, b)][h]
+                pts[a] += h / 2
+                pts[b] += 5 - h / 2
             for t in ids:
                 g = sum(1 for o in ids if pts[o] > pts[t])
                 e = sum(1 for o in ids if o != t and pts[o] == pts[t])
@@ -236,10 +357,11 @@ class StrengthUncertainty(unittest.TestCase):
             c["se"] = {t: 3.0 for t in ids}
         stats = {}
         t0 = time.time()
-        a = yr.simulate(st, ids, {t: 0.0 for t in ids}, [None] * 15, spots=6, sims=50000, seed=4, stats=stats)
-        self.assertLess(time.time() - t0, 90)                                                       # fifteen weeks left, fifty thousand seasons; loose, CI runners take 2-4x a laptop's ~6 s
+        weeks = [rotation(ids, w) for w in range(15)]
+        a = yr.simulate(st, ids, {t: 0.0 for t in ids}, weeks, spots=6, sims=50000, seed=4, stats=stats)
+        self.assertLess(time.time() - t0, 100)                                                      # fifteen weeks left, fifty thousand seasons; loose, CI runners take 2-4x a laptop's ~25 s
         self.assertTrue(0 < stats["margin"] < 3, stats)
-        self.assertEqual(a, yr.simulate(st, ids, {t: 0.0 for t in ids}, [None] * 15, spots=6, sims=50000, seed=4))
+        self.assertEqual(a, yr.simulate(st, ids, {t: 0.0 for t in ids}, weeks, spots=6, sims=50000, seed=4))
         self.assertAlmostEqual(sum(r["playoff"] for r in a.values()), 6, places=6)
 
 
@@ -255,7 +377,7 @@ class Backtest(unittest.TestCase):
         headers = list(next(iter(wd[0]["teams"].values()))["cols"])
         specs, _ = yr.plan(st0["categories"] or [h for h in headers if h and not h.endswith("M/A*")], headers)
         done = wd[:4]
-        bt = yr.backtest(done, specs, sorted(teams))
+        bt = yr.backtest(done, specs, sorted(teams), model="m0")
         self.assertEqual(bt["games"], 3 * 9)                                                     # weeks 2-4, nine matchups each
         self.assertEqual([w["week"] for w in bt["weeks"]], [2, 3, 4])
         self.assertEqual(sum(b["games"] for b in bt["bins"]), bt["games"])
@@ -321,7 +443,7 @@ class Backtest(unittest.TestCase):
         doc = golden.build_report(18, 5, regular=10)
         o = doc["odds"]
         self.assertEqual(o["accuracy"]["games"], 3 * 9)
-        self.assertEqual(o["model"]["version"], 2)
+        self.assertEqual(o["model"]["version"], 3)
         self.assertIsNone(o["model"]["halfLife"])                                                 # four finished weeks: equal weights
         self.assertIsNone(golden.build_report(18, 2, regular=10)["odds"]["accuracy"])             # a single finished week: nothing to forecast yet
 
@@ -370,7 +492,7 @@ class InTheReport(unittest.TestCase):
             self.assertEqual((o["sims"], o["scheduleWeeks"], o["complete"]), (50000, 7, True))     # the whole schedule is read in the first pass
             self.assertEqual(sorted(map(int, o["schedule"])), [4, 5, 6, 7, 8, 9, 10])                   # the pairings still to come travel with the report
             self.assertTrue(0 < o["margin"] < 3, o["margin"])                                         # the simulation noise, measured between batches (percentage points)
-            self.assertEqual(o["model"]["version"], 2)
+            self.assertEqual(o["model"]["version"], 3)
             with open(os.path.join(d, "9-schedule.json")) as f:
                 self.assertEqual(len(json.load(f)), 6)                                              # the pairings of the six future weeks were remembered
 
