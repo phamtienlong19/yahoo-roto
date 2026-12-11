@@ -54,7 +54,7 @@ function save(p,name){return new Promise(function(res,rej){var t=setTimeout(func
  for(var b of ['livestand','roto','totals','weekly','power','matrix','allplay','real','luck','luckweeks','catluck','matchlog','kings','boom','standings','records','sos','odds','outlook','form','split','performance']){
   p=await load('season=1&board='+b);R.alias[b]=[txt(p.d.querySelector('h1')),txt(p.d.querySelector('#nav .active')),txt(p.d.querySelector('#lensbar button.on')),p.w.location.search];}
  p=await load('season=1&board=real');R.tabs=[].slice.call(p.d.querySelectorAll('#nav button')).map(txt);R.lenses=[].slice.call(p.d.querySelectorAll('#lensbar .seg:first-child button')).map(txt);R.realHeads=[].slice.call(p.d.querySelectorAll('.tscroll .st thead tr:last-child th')).map(txt);
- p=await load('season=1&board=standings&lens=odds');R.odH1=txt(p.d.querySelector('h1'));R.odHeads=[].slice.call(p.d.querySelectorAll('.tscroll .st:not(.acct) thead tr:last-child th')).map(txt);R.odRows=p.d.querySelectorAll('.tscroll .st:not(.acct) tbody tr').length;R.odBars=p.d.querySelectorAll('.tscroll .st tbody tr:first-child .hb i').length;R.odIn=p.d.querySelectorAll('.tscroll .st tbody tr:first-child .hb i.po').length;R.odRange=p.d.querySelectorAll('#snapbar button').length;R.odPct=txt(p.d.querySelector('.tscroll .st tbody tr:first-child td.total'));
+ p=await load('season=1&board=standings&lens=odds');R.odH1=txt(p.d.querySelector('h1'));R.odHeads=[].slice.call(p.d.querySelectorAll('.tscroll .st:not(.acct) thead tr:last-child th')).map(txt);R.odRows=p.d.querySelectorAll('.tscroll .st:not(.acct) tbody tr').length;R.odBars=p.d.querySelectorAll('.tscroll .st tbody tr:first-child .hb i').length;R.odIn=p.d.querySelectorAll('.tscroll .st tbody tr:first-child .hb i.po').length;R.odRange=p.d.querySelectorAll('#snapbar button').length;R.odPct=txt(p.d.querySelector('.tscroll .st tbody tr:first-child td.total'));R.odSince=[].slice.call(p.d.querySelectorAll('.tscroll .st:not(.acct) tbody tr td:nth-last-child(2)')).map(txt);
 
  p=await load('season=1&board=luck&lens=summary');R.defH1=txt(p.d.querySelector('h1'));R.defBasis=txt(p.d.querySelector('#lensbar .seg:nth-child(2) button.on'));R.defUrl=p.w.location.search;
  p=await load('season=1&board=performance&lens=trends');R.trDefH1=txt(p.d.querySelector('h1'));
@@ -464,6 +464,10 @@ class Browser(unittest.TestCase):
         self.assertEqual((self.R["odRows"], self.R["odBars"], self.R["odIn"]), (18, 18, 6))        # a bar per place, the six playoff places in green
         self.assertEqual(self.R["odRange"], 0)                                                       # the week range does not apply to it
         self.assertRegex(self.R["odPct"], r"^(>99|<1|\d+)%$")
+        self.assertEqual(len(self.R["odSince"]), 18)
+        for change in self.R["odSince"]:                                                             # whole percentage points, never more than all 100 of them
+            self.assertRegex(change, "^[+\u2212]?\\d+$")
+            self.assertLessEqual(int(change.lstrip("+\u2212")), 100)
 
     def test_strength_of_schedule_is_the_opponents_record_on_either_basis(self):
         self.assertIn("Strength of Schedule", self.R["sosH1"])
