@@ -46,10 +46,14 @@ jobs:
           python-version: "3.11"
 
       - name: Queue the next run (starts when this one ends; the cron is only the backstop)
+        id: queue
         if: ${{ inputs.league == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run roto-live.yml --ref "${GITHUB_REF_NAME}" || echo "could not queue the next run (the cron will)"
+        run: |
+          bash requeue.sh "${GITHUB_REF_NAME}" && exit 0
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+          echo "::warning::could not queue the next run; trying again when this one ends"
 
       - name: Build and publish the reports
         env:
@@ -122,3 +126,9 @@ jobs:
             sleep "$rest"
           done
           [ "$blocked" = 0 ] || { echo "::error::publishing was blocked during this run (see the 'Roto publish blocked' issue)"; exit 1; }
+
+      - name: Queue the next run again (only if the first try failed)
+        if: ${{ !cancelled() && steps.queue.outputs.failed == '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash requeue.sh "${GITHUB_REF_NAME}" || echo "::warning::could not queue the next run (only the cron is left)"

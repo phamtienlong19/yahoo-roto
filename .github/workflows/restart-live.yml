@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v7
       - name: Cancel the live runs on old code and start one on this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,4 +39,4 @@ jobs:
               gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true
             done
           done
-          gh workflow run roto-live.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          bash requeue.sh "$GITHUB_REF_NAME"
